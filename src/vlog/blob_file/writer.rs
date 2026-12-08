@@ -42,6 +42,16 @@ pub struct Writer {
     pub(crate) last_key: Option<UserKey>,
 
     pub(crate) compression: CompressionType,
+
+    /// When `true`, [`Writer::write_raw`] writes the given value bytes
+    /// verbatim instead of (re)compressing them.
+    ///
+    /// This is used by blob relocation/GC to copy already-compressed blobs
+    /// byte-for-byte from a source blob file into a new one, so the on-disk
+    /// size stays identical. The file-level [`Metadata`] still records
+    /// [`Self::compression`], which is what readers use (also after a
+    /// reopen) to decode the payload.
+    passthrough: bool,
 }
 
 impl Writer {
@@ -79,11 +89,22 @@ impl Writer {
             last_key: None,
 
             compression: CompressionType::None,
+            passthrough: false,
         })
     }
 
     pub fn use_compression(mut self, compressor: CompressionType) -> Self {
         self.compression = compressor;
+        self
+    }
+
+    /// Configures the writer for blob relocation: the value bytes passed to
+    /// [`Writer::write_raw`] are already encoded with `compression` (e.g.
+    /// LZ4) and are copied verbatim, while `compression` is persisted in the
+    /// blob file metadata so the blobs can be decoded after reopening.
+    pub(crate) fn use_passthrough_compression(mut self, compression: CompressionType) -> Self {
+        self.compression = compression;
+        self.passthrough = true;
         self
     }
 
@@ -132,11 +153,19 @@ impl Writer {
         // Write header
         self.writer.write_all(BLOB_HEADER_MAGIC)?;
 
-        let value = match &self.compression {
-            CompressionType::None => std::borrow::Cow::Borrowed(value),
+        // In passthrough (relocation) mode the payload is the source blob's
+        // already-encoded (possibly compressed) bytes, so it is copied as-is.
+        // The file metadata still records `self.compression`, which tells
+        // readers whether to decode the payload.
+        let value = if self.passthrough {
+            std::borrow::Cow::Borrowed(value)
+        } else {
+            match &self.compression {
+                CompressionType::None => std::borrow::Cow::Borrowed(value),
 
-            #[cfg(feature = "lz4")]
-            CompressionType::Lz4 => std::borrow::Cow::Owned(lz4_flex::compress(value)),
+                #[cfg(feature = "lz4")]
+                CompressionType::Lz4 => std::borrow::Cow::Owned(lz4_flex::compress(value)),
+            }
         };
 
         let checksum = {

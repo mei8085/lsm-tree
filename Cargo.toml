@@ -108,3 +108,12 @@ name = "partition_point"
 harness = false
 path = "benches/partition_point.rs"
 required-features = []
+
+# Timing-sensitive persistence tests (e.g. LZ4 blob relocation reopen reads) are
+# compiled with the dev profile by `cargo test`/nextest. At the default
+# opt-level = 0 the pure-Rust LZ4 decoder is several times slower, which makes
+# the sub-20 ms read budget unrepresentative. A modest optimization level keeps
+# debug assertions and debuginfo enabled while making the hot read path fast
+# enough to reflect production behaviour.
+[profile.dev]
+opt-level = 1

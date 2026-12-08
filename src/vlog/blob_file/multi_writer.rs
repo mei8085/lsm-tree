@@ -29,7 +29,11 @@ pub struct MultiWriter {
     id_generator: SequenceNumberCounter,
 
     compression: CompressionType,
-    passthrough_compression: CompressionType,
+
+    /// When `true`, relocated blobs are copied verbatim (already compressed)
+    /// instead of being compressed again. The compression type is still
+    /// recorded in every created blob file's metadata.
+    passthrough: bool,
 
     tree_id: TreeId,
     descriptor_table: Option<Arc<DescriptorTable>>,
@@ -63,7 +67,7 @@ impl MultiWriter {
             results: Vec::new(),
 
             compression: CompressionType::None,
-            passthrough_compression: CompressionType::None,
+            passthrough: false,
 
             tree_id,
             descriptor_table,
@@ -77,13 +81,19 @@ impl MultiWriter {
         self
     }
 
-    /// Sets the compression method in blob file writer metadata, but does not actually compress blobs.
+    /// Sets the compression method recorded in blob file metadata, but does not
+    /// actually compress blobs: the bytes written via [`MultiWriter::write_raw`]
+    /// are already encoded with `compression` and are passed through verbatim.
     ///
-    /// This is used in garbage collection to pass through already-compressed blobs, but correctly
-    /// set the compression type in the metadata.
+    /// This is used in garbage collection / blob relocation to copy
+    /// already-compressed blobs without recompressing them (which could change
+    /// the on-disk size), while still persisting the correct compression tag
+    /// so the relocated blobs are decoded correctly after a reopen.
     pub(crate) fn use_passthrough_compression(mut self, compression: CompressionType) -> Self {
         assert_eq!(self.compression, CompressionType::None);
-        self.passthrough_compression = compression;
+        self.compression = compression;
+        self.passthrough = true;
+        self.active_writer = self.active_writer.use_passthrough_compression(compression);
         self
     }
 
@@ -103,15 +113,15 @@ impl MultiWriter {
         let new_blob_file_id = self.id_generator.next();
         let blob_file_path = self.folder.join(new_blob_file_id.to_string());
 
-        let new_writer = Writer::new(blob_file_path, new_blob_file_id, self.tree_id)?
-            .use_compression(self.compression);
+        let new_writer = Writer::new(blob_file_path, new_blob_file_id, self.tree_id)?;
+        let new_writer = if self.passthrough {
+            new_writer.use_passthrough_compression(self.compression)
+        } else {
+            new_writer.use_compression(self.compression)
+        };
 
         let old_writer = std::mem::replace(&mut self.active_writer, new_writer);
-        let blob_file = Self::consume_writer(
-            old_writer,
-            self.passthrough_compression,
-            self.descriptor_table.clone(),
-        )?;
+        let blob_file = Self::consume_writer(old_writer, self.descriptor_table.clone())?;
         self.results.extend(blob_file);
 
         Ok(())
@@ -119,7 +129,6 @@ impl MultiWriter {
 
     fn consume_writer(
         writer: Writer,
-        passthrough_compression: CompressionType,
         descriptor_table: Option<Arc<DescriptorTable>>,
     ) -> crate::Result<Option<BlobFile>> {
         if writer.item_count > 0 {
@@ -157,11 +166,11 @@ impl MultiWriter {
                     total_uncompressed_bytes: metadata.total_uncompressed_bytes,
                     key_range: metadata.key_range.clone(),
 
-                    compression: if passthrough_compression == CompressionType::None {
-                        metadata.compression
-                    } else {
-                        passthrough_compression
-                    },
+                    // The metadata encoded into the file by `writer.finish()`
+                    // already carries the correct compression (also in
+                    // passthrough/relocation mode), so the in-memory view and
+                    // the view after recovery stay consistent.
+                    compression: metadata.compression,
                 },
             }));
 
@@ -243,12 +252,122 @@ impl MultiWriter {
     }
 
     pub(crate) fn finish(mut self) -> crate::Result<Vec<BlobFile>> {
-        let blob_file = Self::consume_writer(
-            self.active_writer,
-            self.passthrough_compression,
-            self.descriptor_table.clone(),
-        )?;
+        let blob_file = Self::consume_writer(self.active_writer, self.descriptor_table.clone())?;
         self.results.extend(blob_file);
         Ok(self.results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "lz4")]
+    use crate::vlog::blob_file::meta::Metadata;
+    use crate::vlog::blob_file::reader::Reader;
+    use test_log::test;
+
+    /// Relocation passes already-compressed LZ4 payloads through verbatim.
+    /// The compression tag must be persisted in every created blob file's
+    /// metadata (including files produced by rotation), otherwise recovery
+    /// reads the raw compressed bytes as if they were uncompressed.
+    #[test]
+    #[cfg(feature = "lz4")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "test payloads are far below u32::MAX"
+    )]
+    fn passthrough_lz4_metadata_is_persisted_across_rotation() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let mut writer = MultiWriter::new(SequenceNumberCounter::default(), dir.path(), 0, None)?
+            .use_target_size(4_096)
+            .use_passthrough_compression(CompressionType::Lz4);
+
+        let originals: Vec<Vec<u8>> = (0..60)
+            .map(|i| {
+                format!("passthrough-relocation-value-{i:03}-")
+                    .repeat(250)
+                    .into_bytes()
+            })
+            .collect();
+
+        let mut written = Vec::new();
+
+        for (i, original) in originals.iter().enumerate() {
+            // The scanner hands relocation the source file's on-disk payload,
+            // i.e. already LZ4-compressed bytes.
+            let compressed = lz4_flex::compress(original);
+            let key = format!("k{i:03}");
+
+            let handle = writer.write_raw(key.as_bytes(), 0, &compressed, original.len() as u32)?;
+
+            assert_eq!(handle.on_disk_size as usize, compressed.len());
+            written.push((key, handle, compressed.len()));
+        }
+
+        let files = writer.finish()?;
+        assert!(
+            files.len() >= 2,
+            "expected rotation into multiple blob files"
+        );
+
+        for blob_file in &files {
+            // In-memory metadata used by live reads...
+            assert_eq!(blob_file.0.meta.compression, CompressionType::Lz4);
+
+            // ...and the metadata section persisted to disk, which is what
+            // `recover_blob_files` reads after a reopen.
+            let file = std::fs::File::open(blob_file.path())?;
+            let reader = sfa::Reader::new(blob_file.path())?;
+            let toc = reader.toc();
+            let meta_section = toc.section(b"meta").ok_or(crate::Error::Unrecoverable)?;
+            let metadata_slice =
+                crate::file::read_exact(&file, meta_section.pos(), meta_section.len() as usize)?;
+            let persisted = Metadata::from_slice(&metadata_slice)?;
+            assert_eq!(persisted.compression, CompressionType::Lz4);
+        }
+
+        // Every relocated handle must decode back to the original value.
+        for ((key, handle, compressed_len), original) in written.iter().zip(originals.iter()) {
+            let blob_file = files
+                .iter()
+                .find(|f| f.id() == handle.blob_file_id)
+                .ok_or(crate::Error::Unrecoverable)?;
+
+            let file = std::fs::File::open(blob_file.path())?;
+            let value = Reader::new(blob_file, &file).get(key.as_bytes(), handle)?;
+
+            assert_eq!(&*value, original);
+            assert_eq!(handle.on_disk_size as usize, *compressed_len);
+        }
+
+        Ok(())
+    }
+
+    /// Without compression, passthrough relocation is a plain byte copy and the
+    /// persisted metadata must still tag the file as uncompressed.
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "test payload is far below u32::MAX"
+    )]
+    fn passthrough_none_metadata_is_persisted() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let mut writer = MultiWriter::new(SequenceNumberCounter::default(), dir.path(), 0, None)?
+            .use_passthrough_compression(CompressionType::None);
+
+        let payload = b"plain uncompressed relocation payload".repeat(100);
+        let handle = writer.write_raw(b"k", 0, &payload, payload.len() as u32)?;
+        let files = writer.finish()?;
+        let blob_file = files.first().ok_or(crate::Error::Unrecoverable)?;
+
+        assert_eq!(blob_file.0.meta.compression, CompressionType::None);
+
+        let file = std::fs::File::open(blob_file.path())?;
+        let value = Reader::new(blob_file, &file).get(b"k", &handle)?;
+        assert_eq!(&*value, &payload);
+
+        Ok(())
     }
 }
