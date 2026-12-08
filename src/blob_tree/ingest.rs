@@ -20,6 +20,9 @@ pub struct BlobIngestion<'a> {
     seqno: SeqNo,
     separation_threshold: u32,
     last_key: Option<UserKey>,
+
+    /// Clear-generation captured when the ingestion starts.
+    clear_epoch: u64,
 }
 
 impl<'a> BlobIngestion<'a> {
@@ -61,6 +64,11 @@ impl<'a> BlobIngestion<'a> {
             seqno: 0,
             separation_threshold,
             last_key: None,
+            clear_epoch: tree
+                .index
+                .version_history
+                .read()
+                .map_or(0, |x| x.clear_epoch()),
         })
     }
 
@@ -201,6 +209,11 @@ impl<'a> BlobIngestion<'a> {
         #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
         let mut version_lock = index.version_history.write().expect("lock is poisoned");
 
+        // IMPORTANT: Use the clear-generation captured when the ingestion
+        // started. If the tree was cleared while we were ingesting, the whole
+        // batch predates the clear and must be discarded.
+        let clear_epoch = self.clear_epoch;
+
         // Allocate the next global sequence number. This seqno will be shared
         // by all ingested tables, blob files, and the version that registers
         // them, ensuring consistent MVCC snapshots across the value log.
@@ -242,11 +255,13 @@ impl<'a> BlobIngestion<'a> {
         // critical for GC correctness - we must not delete blob files that are
         // still referenced by visible snapshots.
         //
-        // We use upgrade_version_with_seqno (instead of upgrade_version) because
+        // We use upgrade_version_if_epoch (instead of upgrade_version) because
         // we need precise control over the seqno: it must match the seqno we
-        // already assigned to the recovered tables.
-        version_lock.upgrade_version_with_seqno(
+        // already assigned to the recovered tables, and we must not commit if
+        // the tree was cleared in the meantime.
+        let applied = version_lock.upgrade_version_if_epoch(
             &index.config.path,
+            clear_epoch,
             |current| {
                 let mut copy = current.clone();
                 copy.version =
@@ -257,6 +272,20 @@ impl<'a> BlobIngestion<'a> {
             global_seqno,
             &self.tree.index.config.visible_seqno,
         )?;
+
+        if !applied {
+            log::debug!("Discarding ingestion result because the tree was cleared in the meantime");
+
+            for table in &created_tables {
+                table.mark_as_deleted();
+            }
+
+            for blob_file in &blob_files {
+                blob_file.mark_as_deleted();
+            }
+
+            return Ok(());
+        }
 
         // Perform maintenance on the version history (e.g., clean up old versions).
         // We use gc_watermark=0 since ingestion doesn't affect sealed memtables.

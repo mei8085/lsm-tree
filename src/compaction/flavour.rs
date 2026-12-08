@@ -120,7 +120,12 @@ pub(super) fn prepare_table_writer(
 pub(super) trait CompactionFlavour {
     fn write(&mut self, item: InternalValue) -> crate::Result<()>;
 
-    #[warn(clippy::too_many_arguments)]
+    /// Commits the compaction result to the version history.
+    ///
+    /// Returns `false` (and cleans up the freshly written files) if the tree
+    /// was cleared after `clear_epoch` was captured, because committing would
+    /// resurrect pre-clear data.
+    #[allow(clippy::too_many_arguments, reason = "internal trait method")]
     fn finish(
         self: Box<Self>,
         super_version: &mut SuperVersions,
@@ -129,7 +134,8 @@ pub(super) trait CompactionFlavour {
         dst_lvl: usize,
         blob_frag_map: FragmentationMap,
         extra_blob_files: Vec<BlobFile>,
-    ) -> crate::Result<()>;
+        clear_epoch: u64,
+    ) -> crate::Result<bool>;
 }
 
 /// Compaction worker that will relocate blobs that sit in blob files that are being rewritten
@@ -263,7 +269,8 @@ impl CompactionFlavour for RelocatingCompaction {
         dst_lvl: usize,
         blob_frag_map_diff: FragmentationMap,
         extra_blob_files: Vec<BlobFile>,
-    ) -> crate::Result<()> {
+        clear_epoch: u64,
+    ) -> crate::Result<bool> {
         log::debug!(
             "Relocating compaction done in {:?}",
             self.inner.start.elapsed(),
@@ -285,8 +292,13 @@ impl CompactionFlavour for RelocatingCompaction {
             }
         }
 
-        super_version.upgrade_version(
+        // NOTE: Keep a handle on the created files, so they can be deleted if
+        // the merge gets discarded because the tree was cleared.
+        let created_blob_files_for_cleanup = created_blob_files.clone();
+
+        let applied = super_version.upgrade_version_if_epoch(
             &opts.config.path,
+            clear_epoch,
             |current| {
                 let mut copy = current.clone();
 
@@ -308,9 +320,26 @@ impl CompactionFlavour for RelocatingCompaction {
 
                 Ok(copy)
             },
-            &opts.global_seqno,
+            opts.global_seqno.next(),
             &opts.visible_seqno,
         )?;
+
+        if !applied {
+            log::debug!(
+                "Discarding relocation result because the tree was cleared in the meantime"
+            );
+
+            // The created files belong to the pre-clear tree: delete them.
+            for table in &created_tables {
+                table.mark_as_deleted();
+            }
+
+            for blob_file in &created_blob_files_for_cleanup {
+                blob_file.mark_as_deleted();
+            }
+
+            return Ok(false);
+        }
 
         // NOTE: If the application were to crash >here< it's fine
         // The tables/blob files are not referenced anymore, and will be
@@ -323,7 +352,7 @@ impl CompactionFlavour for RelocatingCompaction {
             blob_file.mark_as_deleted();
         }
 
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -398,7 +427,8 @@ impl CompactionFlavour for StandardCompaction {
         dst_lvl: usize,
         blob_frag_map: FragmentationMap,
         extra_blob_files: Vec<BlobFile>,
-    ) -> crate::Result<()> {
+        clear_epoch: u64,
+    ) -> crate::Result<bool> {
         log::debug!("Compaction done in {:?}", self.start.elapsed());
 
         let table_ids_to_delete = std::mem::take(&mut self.tables_to_rewrite);
@@ -415,8 +445,14 @@ impl CompactionFlavour for StandardCompaction {
             }
         }
 
-        super_version.upgrade_version(
+        // NOTE: Keep a handle on the files created by the compaction filter, so
+        // they can be deleted if the merge gets discarded because the tree was
+        // cleared.
+        let extra_blob_files_for_cleanup = extra_blob_files.clone();
+
+        let applied = super_version.upgrade_version_if_epoch(
             &opts.config.path,
+            clear_epoch,
             |current| {
                 let mut copy = current.clone();
 
@@ -438,9 +474,26 @@ impl CompactionFlavour for StandardCompaction {
 
                 Ok(copy)
             },
-            &opts.global_seqno,
+            opts.global_seqno.next(),
             &opts.visible_seqno,
         )?;
+
+        if !applied {
+            log::debug!(
+                "Discarding compaction result because the tree was cleared in the meantime"
+            );
+
+            // The created files belong to the pre-clear tree: delete them.
+            for table in &created_tables {
+                table.mark_as_deleted();
+            }
+
+            for blob_file in &extra_blob_files_for_cleanup {
+                blob_file.mark_as_deleted();
+            }
+
+            return Ok(false);
+        }
 
         // NOTE: If the application were to crash >here< it's fine
         // The tables are not referenced anymore, and will be
@@ -453,7 +506,7 @@ impl CompactionFlavour for StandardCompaction {
             blob_file.mark_as_deleted();
         }
 
-        Ok(())
+        Ok(true)
     }
 }
 

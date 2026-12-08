@@ -23,6 +23,12 @@ pub struct Ingestion<'a> {
     pub(crate) writer: MultiWriter,
     seqno: SeqNo,
     last_key: Option<UserKey>,
+
+    /// Clear-generation captured when the ingestion starts.
+    ///
+    /// If the tree is cleared while the ingestion is in progress, the whole
+    /// batch predates the clear and must not be committed.
+    clear_epoch: u64,
 }
 
 impl<'a> Ingestion<'a> {
@@ -107,6 +113,7 @@ impl<'a> Ingestion<'a> {
             writer,
             seqno: 0,
             last_key: None,
+            clear_epoch: tree.version_history.read().map_or(0, |x| x.clear_epoch()),
         })
     }
 
@@ -276,6 +283,11 @@ impl<'a> Ingestion<'a> {
         #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
         let mut version_lock = self.tree.version_history.write().expect("lock is poisoned");
 
+        // IMPORTANT: Use the clear-generation captured when the ingestion
+        // started. If the tree was cleared while we were ingesting, the whole
+        // batch predates the clear and must be discarded.
+        let clear_epoch = self.clear_epoch;
+
         // Allocate the next global sequence number. This seqno will be shared
         // by all ingested tables and the version that registers them, ensuring
         // consistent MVCC snapshots.
@@ -310,11 +322,13 @@ impl<'a> Ingestion<'a> {
         // we allocated earlier. This ensures the version and all tables share
         // the same sequence number.
         //
-        // We use upgrade_version_with_seqno (instead of upgrade_version) because
+        // We use upgrade_version_if_epoch (instead of upgrade_version) because
         // we need precise control over the seqno: it must match the seqno we
-        // already assigned to the recovered tables.
-        version_lock.upgrade_version_with_seqno(
+        // already assigned to the recovered tables, and we must not commit if
+        // the tree was cleared in the meantime.
+        let applied = version_lock.upgrade_version_if_epoch(
             &self.tree.config.path,
+            clear_epoch,
             |current| {
                 let mut copy = current.clone();
                 copy.version = copy.version.with_new_l0_run(&created_tables, None, None);
@@ -323,6 +337,16 @@ impl<'a> Ingestion<'a> {
             global_seqno,
             &self.tree.config.visible_seqno,
         )?;
+
+        if !applied {
+            log::debug!("Discarding ingestion result because the tree was cleared in the meantime");
+
+            for table in &created_tables {
+                table.mark_as_deleted();
+            }
+
+            return Ok(());
+        }
 
         // Perform maintenance on the version history (e.g., clean up old versions).
         // We use gc_watermark=0 since ingestion doesn't affect sealed memtables.

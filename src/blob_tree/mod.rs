@@ -489,6 +489,7 @@ impl AbstractTree for BlobTree {
         frag_map: Option<FragmentationMap>,
         sealed_memtables_to_delete: &[MemtableId],
         gc_watermark: SeqNo,
+        clear_epoch: u64,
     ) -> crate::Result<()> {
         self.index.register_tables(
             tables,
@@ -496,6 +497,7 @@ impl AbstractTree for BlobTree {
             frag_map,
             sealed_memtables_to_delete,
             gc_watermark,
+            clear_epoch,
         )
     }
 

@@ -264,18 +264,40 @@ impl AbstractTree for Tree {
     fn clear(&self) -> crate::Result<()> {
         let mut versions = self.get_version_history_lock();
 
-        versions.upgrade_version(
+        // NOTE: Use the tree type stored in the current version instead of
+        // `self.tree_type()`: for a BlobTree, `Tree::clear` runs on the index
+        // tree whose `tree_type()` reports `Standard`, which would persist a
+        // standard manifest for a key-value-separated tree - making it
+        // impossible to re-open it later.
+        let previous_tree_type = versions.latest_version().version.tree_type();
+
+        let (dropped_tables, dropped_blob_files) = versions.clear_with(
             &self.config.path,
             |v| {
                 let mut copy = v.clone();
                 copy.active_memtable = Arc::new(Memtable::new(self.memtable_id_counter.next()));
                 copy.sealed_memtables = Arc::default();
-                copy.version = Version::new(v.version.id() + 1, self.tree_type());
+                copy.version = Version::new(v.version.id() + 1, previous_tree_type);
                 Ok(copy)
             },
             &self.config.seqno,
             &self.config.visible_seqno,
-        )
+        )?;
+
+        drop(versions);
+
+        // NOTE: If the application were to crash >here< it's fine:
+        // the dropped files are not referenced anymore and will be
+        // cleaned up upon recovery.
+        for table in dropped_tables {
+            table.mark_as_deleted();
+        }
+
+        for blob_file in dropped_blob_files {
+            blob_file.mark_as_deleted();
+        }
+
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -437,6 +459,7 @@ impl AbstractTree for Tree {
         frag_map: Option<crate::blob_tree::FragmentationMap>,
         sealed_memtables_to_delete: &[crate::tree::inner::MemtableId],
         gc_watermark: SeqNo,
+        clear_epoch: u64,
     ) -> crate::Result<()> {
         log::trace!(
             "Registering {} tables, {} blob files",
@@ -449,8 +472,9 @@ impl AbstractTree for Tree {
         #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
         let mut version_lock = self.version_history.write().expect("lock is poisoned");
 
-        version_lock.upgrade_version(
+        let applied = version_lock.upgrade_version_if_epoch(
             &self.config.path,
+            clear_epoch,
             |current| {
                 let mut copy = current.clone();
 
@@ -467,9 +491,25 @@ impl AbstractTree for Tree {
 
                 Ok(copy)
             },
-            &self.config.seqno,
+            self.config.seqno.next(),
             &self.config.visible_seqno,
         )?;
+
+        if !applied {
+            log::debug!("Discarding flush result because the tree was cleared in the meantime");
+
+            // The tables/blobs were written for the pre-clear tree and must
+            // not be referenced by the post-clear tree; delete them.
+            for table in tables {
+                table.mark_as_deleted();
+            }
+
+            for blob_file in blob_files.unwrap_or_default() {
+                blob_file.mark_as_deleted();
+            }
+
+            return Ok(());
+        }
 
         if let Err(e) = version_lock.maintenance(&self.config.path, gc_watermark) {
             log::warn!("Version GC failed: {e:?}");
@@ -495,6 +535,10 @@ impl AbstractTree for Tree {
 
         // Rotate does not modify the memtable, so it cannot break snapshots
         copy.seqno = super_version.seqno;
+
+        // IMPORTANT: Drop any in-flight flush of the memtables we just
+        // discarded, otherwise it would register pre-clear data as tables.
+        copy.clear_epoch = copy.clear_epoch.wrapping_add(1);
 
         version_history_lock.replace_latest_version(copy);
 

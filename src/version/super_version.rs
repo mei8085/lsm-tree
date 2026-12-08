@@ -6,7 +6,7 @@ use crate::{
     memtable::Memtable,
     tree::sealed::SealedMemtables,
     version::{persist_version, Version},
-    SeqNo, SequenceNumberCounter,
+    BlobFile, SeqNo, SequenceNumberCounter, Table,
 };
 use std::{collections::VecDeque, path::Path, sync::Arc};
 
@@ -24,6 +24,14 @@ pub struct SuperVersion {
     pub(crate) version: Version,
 
     pub(crate) seqno: SeqNo,
+
+    /// Generation counter that is incremented by every `clear()`.
+    ///
+    /// Background jobs (flush, compaction, ingestion) capture this value before
+    /// they start working and only commit their result if it still matches the
+    /// latest super version. If it does not match, the tree was cleared while
+    /// the job was running, and the job's output would resurrect pre-clear data.
+    pub(crate) clear_epoch: u64,
 }
 
 pub struct SuperVersions(VecDeque<SuperVersion>);
@@ -36,9 +44,16 @@ impl SuperVersions {
                 sealed_memtables: Arc::default(),
                 version,
                 seqno: 0,
+                clear_epoch: 0,
             }]
             .into(),
         )
+    }
+
+    /// Returns the clear-generation of the latest super version.
+    #[must_use]
+    pub fn clear_epoch(&self) -> u64 {
+        self.latest_version().clear_epoch
     }
 
     pub fn memtable_size_sum(&self) -> u64 {
@@ -104,37 +119,36 @@ impl SuperVersions {
         Ok(())
     }
 
-    /// Modifies the level manifest atomically.
+    /// Modifies the level manifest atomically, but only if the clear-generation
+    /// still matches `epoch`.
     ///
-    /// The function accepts a transition function that receives the current version
-    /// and returns a new version.
+    /// Background jobs capture the epoch before they start working. If a
+    /// `clear()` occurred while the job was running, `epoch` is stale and the
+    /// transition is dropped, preventing pre-clear data from being resurrected.
     ///
-    /// The function takes care of persisting the version changes on disk.
-    pub(crate) fn upgrade_version<F: FnOnce(&SuperVersion) -> crate::Result<SuperVersion>>(
-        &mut self,
-        tree_path: &Path,
-        f: F,
-        seqno: &SequenceNumberCounter,
-        visible_seqno: &SequenceNumberCounter,
-    ) -> crate::Result<()> {
-        self.upgrade_version_with_seqno(tree_path, f, seqno.next(), visible_seqno)
-    }
-
-    /// Like `upgrade_version`, but takes an already-allocated sequence number.
-    ///
-    /// This is useful when the seqno must be coordinated with other operations
-    /// (e.g., bulk ingestion where tables are recovered with the same seqno).
-    pub(crate) fn upgrade_version_with_seqno<
+    /// Returns `true` if the transition was applied.
+    pub(crate) fn upgrade_version_if_epoch<
         F: FnOnce(&SuperVersion) -> crate::Result<SuperVersion>,
     >(
         &mut self,
         tree_path: &Path,
+        epoch: u64,
         f: F,
         seqno: SeqNo,
         visible_seqno: &SequenceNumberCounter,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<bool> {
+        if self.clear_epoch() != epoch {
+            log::debug!(
+                "Discarding stale version transition: clear_epoch={epoch} is no longer current ({})",
+                self.clear_epoch(),
+            );
+            return Ok(false);
+        }
+
         let mut next_version = f(&self.latest_version())?;
         next_version.seqno = seqno;
+        next_version.clear_epoch = epoch;
+
         log::trace!("Next version seqno={}", next_version.seqno);
 
         persist_version(tree_path, &next_version.version)?;
@@ -142,7 +156,47 @@ impl SuperVersions {
 
         visible_seqno.fetch_max(seqno + 1);
 
-        Ok(())
+        Ok(true)
+    }
+
+    /// Atomically installs a post-clear super version, bumping the clear-generation.
+    ///
+    /// Any background job that captured the previous generation will have its
+    /// commit dropped (see [`Self::upgrade_version_if_epoch`]).
+    ///
+    /// Returns all tables and blob files that were referenced by the latest
+    /// version before the clear, so the caller can delete them from disk.
+    pub(crate) fn clear_with<F: FnOnce(&SuperVersion) -> crate::Result<SuperVersion>>(
+        &mut self,
+        tree_path: &Path,
+        f: F,
+        seqno: &SequenceNumberCounter,
+        visible_seqno: &SequenceNumberCounter,
+    ) -> crate::Result<(Vec<Table>, Vec<BlobFile>)> {
+        let clear_epoch = self.clear_epoch().wrapping_add(1);
+        let next_seqno = seqno.next();
+
+        let previous = self.latest_version();
+
+        let mut next_version = f(&previous)?;
+        next_version.seqno = next_seqno;
+        next_version.clear_epoch = clear_epoch;
+
+        log::trace!(
+            "Clear installed version {} with seqno={}, clear_epoch={clear_epoch}",
+            next_version.version.id(),
+            next_version.seqno,
+        );
+
+        persist_version(tree_path, &next_version.version)?;
+        self.append_version(next_version);
+
+        visible_seqno.fetch_max(next_seqno + 1);
+
+        Ok((
+            previous.version.iter_tables().cloned().collect(),
+            previous.version.blob_files.iter().cloned().collect(),
+        ))
     }
 
     pub fn append_version(&mut self, version: SuperVersion) {
@@ -209,18 +263,21 @@ mod tests {
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 0,
+                    clear_epoch: 0,
                 },
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 1,
+                    clear_epoch: 0,
                 },
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 2,
+                    clear_epoch: 0,
                 },
             ]
             .into(),
@@ -242,18 +299,21 @@ mod tests {
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 0,
+                    clear_epoch: 0,
                 },
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 1,
+                    clear_epoch: 0,
                 },
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 2,
+                    clear_epoch: 0,
                 },
             ]
             .into(),
@@ -275,24 +335,28 @@ mod tests {
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 0,
+                    clear_epoch: 0,
                 },
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 1,
+                    clear_epoch: 0,
                 },
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 2,
+                    clear_epoch: 0,
                 },
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 8,
+                    clear_epoch: 0,
                 },
             ]
             .into(),
@@ -314,12 +378,14 @@ mod tests {
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 0,
+                    clear_epoch: 0,
                 },
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 8,
+                    clear_epoch: 0,
                 },
             ]
             .into(),
@@ -341,12 +407,14 @@ mod tests {
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 0,
+                    clear_epoch: 0,
                 },
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
                     sealed_memtables: Arc::default(),
                     version: Version::new(0, crate::TreeType::Standard),
                     seqno: 2,
+                    clear_epoch: 0,
                 },
             ]
             .into(),
@@ -355,6 +423,72 @@ mod tests {
         history.maintenance(Path::new("."), 3)?;
 
         assert_eq!(history.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn clear_epoch_bumps_and_invalidates_stale_commits() -> crate::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let seqno = SequenceNumberCounter::default();
+        let visible_seqno = SequenceNumberCounter::default();
+
+        let mut history = SuperVersions::new(Version::new(0, crate::TreeType::Standard));
+        let epoch_before = history.clear_epoch();
+        assert_eq!(0, epoch_before);
+
+        // A transition captured before the clear is applied...
+        assert!(history.upgrade_version_if_epoch(
+            folder.path(),
+            epoch_before,
+            |v| {
+                let mut copy = v.clone();
+                copy.version = Version::new(v.version.id() + 1, crate::TreeType::Standard);
+                Ok(copy)
+            },
+            seqno.next(),
+            &visible_seqno,
+        )?);
+
+        // ...then a clear bumps the generation.
+        history.clear_with(
+            folder.path(),
+            |v| {
+                let mut copy = v.clone();
+                copy.version = Version::new(v.version.id() + 1, crate::TreeType::Standard);
+                Ok(copy)
+            },
+            &seqno,
+            &visible_seqno,
+        )?;
+        assert_eq!(epoch_before + 1, history.clear_epoch());
+
+        // A commit using the stale generation is dropped.
+        assert!(!history.upgrade_version_if_epoch(
+            folder.path(),
+            epoch_before,
+            |v| {
+                let mut copy = v.clone();
+                copy.version = Version::new(v.version.id() + 1, crate::TreeType::Standard);
+                Ok(copy)
+            },
+            seqno.next(),
+            &visible_seqno,
+        )?);
+
+        // A commit using the current generation is applied.
+        let epoch_now = history.clear_epoch();
+        assert!(history.upgrade_version_if_epoch(
+            folder.path(),
+            epoch_now,
+            |v| {
+                let mut copy = v.clone();
+                copy.version = Version::new(v.version.id() + 1, crate::TreeType::Standard);
+                Ok(copy)
+            },
+            seqno.next(),
+            &visible_seqno,
+        )?);
 
         Ok(())
     }

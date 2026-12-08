@@ -85,6 +85,12 @@ pub trait AbstractTree {
             return Ok(None);
         }
 
+        // IMPORTANT: Remember the clear-generation of the snapshot we are
+        // flushing. If the tree gets cleared while we write the tables, the
+        // flush result must not be committed, otherwise pre-clear data would
+        // reappear in the (now empty) tree.
+        let clear_epoch = latest.clear_epoch;
+
         let sealed_ids = latest
             .sealed_memtables
             .iter()
@@ -111,6 +117,7 @@ pub trait AbstractTree {
                 None,
                 &sealed_ids,
                 seqno_threshold,
+                clear_epoch,
             )?;
         }
 
@@ -224,6 +231,9 @@ pub trait AbstractTree {
 
     /// Atomically registers flushed tables into the tree, removing their associated sealed memtables.
     ///
+    /// The registration is skipped (and the created tables are cleaned up) if
+    /// the tree was cleared after the caller captured `clear_epoch`.
+    ///
     /// # Errors
     ///
     /// Will return `Err` if an IO error occurs.
@@ -234,6 +244,7 @@ pub trait AbstractTree {
         frag_map: Option<crate::blob_tree::FragmentationMap>,
         sealed_memtables_to_delete: &[crate::tree::inner::MemtableId],
         gc_watermark: SeqNo,
+        clear_epoch: u64,
     ) -> crate::Result<()>;
 
     /// Clears the active memtable atomically.

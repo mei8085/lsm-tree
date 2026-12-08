@@ -96,6 +96,11 @@ pub fn do_compaction(opts: &Options) -> crate::Result<()> {
     #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
     let version_history_lock = opts.version_history.read().expect("lock is poisoned");
 
+    // IMPORTANT: Capture the clear-generation of the version we are basing our
+    // compaction decision on. If the tree is cleared while we are working, the
+    // compaction result would resurrect pre-clear tables, so it must be dropped.
+    let clear_epoch = version_history_lock.clear_epoch();
+
     let start = Instant::now();
     log::trace!(
         "Consulting compaction strategy {:?}",
@@ -110,13 +115,17 @@ pub fn do_compaction(opts: &Options) -> crate::Result<()> {
     log::debug!("Compaction choice: {choice:?} in {:?}", start.elapsed());
 
     match choice {
-        Choice::Merge(payload) => {
-            merge_tables(compaction_state, version_history_lock, opts, &payload)
-        }
+        Choice::Merge(payload) => merge_tables(
+            compaction_state,
+            version_history_lock,
+            opts,
+            &payload,
+            clear_epoch,
+        ),
         Choice::Move(payload) => {
             drop(version_history_lock);
 
-            move_tables(&compaction_state, opts, &payload)
+            move_tables(&compaction_state, opts, &payload, clear_epoch)
         }
         Choice::Drop(payload) => {
             drop(version_history_lock);
@@ -125,6 +134,7 @@ pub fn do_compaction(opts: &Options) -> crate::Result<()> {
                 compaction_state,
                 opts,
                 &payload.into_iter().collect::<Vec<_>>(),
+                clear_epoch,
             )
         }
         Choice::DoNothing => {
@@ -185,6 +195,7 @@ fn move_tables(
     compaction_state: &MutexGuard<'_, CompactionState>,
     opts: &Options,
     payload: &CompactionPayload,
+    clear_epoch: u64,
 ) -> crate::Result<()> {
     #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
     let mut version_history_lock = opts.version_history.write().expect("lock is poisoned");
@@ -203,8 +214,9 @@ fn move_tables(
 
     let table_ids = payload.table_ids.iter().copied().collect::<Vec<_>>();
 
-    version_history_lock.upgrade_version(
+    let applied = version_history_lock.upgrade_version_if_epoch(
         &opts.config.path,
+        clear_epoch,
         |current| {
             let mut copy = current.clone();
 
@@ -214,9 +226,14 @@ fn move_tables(
 
             Ok(copy)
         },
-        &opts.global_seqno,
+        opts.global_seqno.next(),
         &opts.visible_seqno,
     )?;
+
+    if !applied {
+        log::debug!("Discarding table move because the tree was cleared in the meantime");
+        return Ok(());
+    }
 
     if let Err(e) = version_history_lock.maintenance(&opts.config.path, opts.mvcc_gc_watermark) {
         log::error!("Manifest maintenance failed: {e:?}");
@@ -331,9 +348,15 @@ fn merge_tables(
     version_history_lock: RwLockReadGuard<'_, SuperVersions>,
     opts: &Options,
     payload: &CompactionPayload,
+    clear_epoch: u64,
 ) -> crate::Result<()> {
     if opts.stop_signal.is_stopped() {
         log::debug!("Stopping before compaction because of stop signal");
+        return Ok(());
+    }
+
+    if version_history_lock.clear_epoch() != clear_epoch {
+        log::debug!("Stopping before compaction because the tree was cleared");
         return Ok(());
     }
 
@@ -512,6 +535,8 @@ fn merge_tables(
 
     log::trace!("Blob fragmentation diff: {blob_frag_map:#?}");
 
+    // NOTE: The compactor's `finish` re-checks the clear-generation under the
+    // write lock and drops the merge if the tree was cleared in the meantime.
     let extra_blob_files = filter_blob_writer
         .map(BlobFileWriter::finish)
         .transpose()
@@ -526,7 +551,7 @@ fn merge_tables(
         })?
         .unwrap_or_default();
 
-    compactor
+    let applied = compactor
         .finish(
             &mut version_history_lock,
             opts,
@@ -534,6 +559,7 @@ fn merge_tables(
             dst_lvl,
             blob_frag_map,
             extra_blob_files,
+            clear_epoch,
         )
         .inspect_err(|e| {
             // NOTE: We cannot use hidden_guard here because we already locked the compaction state
@@ -548,6 +574,11 @@ fn merge_tables(
     compaction_state
         .hidden_set_mut()
         .show(payload.table_ids.iter().copied());
+
+    if !applied {
+        log::debug!("Discarding compaction result because the tree was cleared in the meantime");
+        return Ok(());
+    }
 
     version_history_lock
         .maintenance(&opts.config.path, opts.mvcc_gc_watermark)
@@ -567,9 +598,15 @@ fn drop_tables(
     compaction_state: MutexGuard<'_, CompactionState>,
     opts: &Options,
     ids_to_drop: &[TableId],
+    clear_epoch: u64,
 ) -> crate::Result<()> {
     #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
     let mut version_history_lock = opts.version_history.write().expect("lock is poisoned");
+
+    if version_history_lock.clear_epoch() != clear_epoch {
+        log::debug!("Discarding table drop because the tree was cleared in the meantime");
+        return Ok(());
+    }
 
     // Fail-safe for buggy compaction strategies
     if compaction_state
@@ -607,8 +644,9 @@ fn drop_tables(
 
     // IMPORTANT: Write the manifest with the removed tables first
     // Otherwise the table files are deleted, but are still referenced!
-    version_history_lock.upgrade_version(
+    let applied = version_history_lock.upgrade_version_if_epoch(
         &opts.config.path,
+        clear_epoch,
         |current| {
             let mut copy = current.clone();
 
@@ -618,9 +656,19 @@ fn drop_tables(
 
             Ok(copy)
         },
-        &opts.global_seqno,
+        opts.global_seqno.next(),
         &opts.visible_seqno,
     )?;
+
+    if !applied {
+        // The tree was cleared while we were dropping; the tables were already
+        // removed from the version, so do not delete anything extra.
+        log::debug!("Discarding table drop because the tree was cleared in the meantime");
+        drop(version_history_lock);
+        drop(compaction_state);
+
+        return Ok(());
+    }
 
     if let Err(e) = version_history_lock.maintenance(&opts.config.path, opts.mvcc_gc_watermark) {
         log::error!("Manifest maintenance failed: {e:?}");
